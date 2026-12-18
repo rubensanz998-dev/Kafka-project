@@ -37,7 +37,8 @@ public class InventoryService {
             log.warn("Pedido {} duplicado, ignorado", cmd.orderId());
             return;
         }
-        var reservation = products.findById(cmd.productId())
+        // Con bloqueo: si chocara con la importación de stock en sus 3 intentos, el pedido acabaría en el DLT.
+        var reservation = products.findByIdForUpdate(cmd.productId())
                 .map(product -> reserve(product, cmd))
                 .orElseGet(() -> Reservation.rejected(cmd.orderId(), cmd.productId(), cmd.quantity(),
                         "Producto desconocido: " + cmd.productId()));
@@ -53,7 +54,7 @@ public class InventoryService {
 
     public void releaseReservation(String orderId) {
         reservations.findByOrderId(orderId).filter(Reservation::release).ifPresent(reservation -> {
-            var product = products.findById(reservation.productId()).orElseThrow();
+            var product = products.findByIdForUpdate(reservation.productId()).orElseThrow();
             product.restock(reservation.quantity());
             products.save(product);
             reservations.save(reservation);

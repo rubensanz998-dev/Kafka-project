@@ -27,6 +27,11 @@ class JpaInventoryAdapter implements ProductRepository, ReservationRepository {
     }
 
     @Override
+    public Optional<Product> findByIdForUpdate(String id) {
+        return products.findByIdForUpdate(id).map(ProductJpaEntity::toDomain);
+    }
+
+    @Override
     public List<Product> findAll() {
         return products.findAll().stream().map(ProductJpaEntity::toDomain).toList();
     }

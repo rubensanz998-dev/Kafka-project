@@ -53,7 +53,7 @@ Proyecto de portfolio para demostrar conocimientos de **Apache Kafka** en un esc
    - `inventory`: PK `reservation.order_id` y comprobación `exists` antes de reservar. `release`/`confirm` solo actúan si el estado es `RESERVED`.
    - `payment`: PK `payment.order_id` y comprobación `exists`. `@Version` fuerza un INSERT, de modo que un duplicado choca con la PK en vez de sobrescribir.
 4. **Error de negocio ≠ error técnico.** Los rechazos de negocio se publican como eventos normales. Solo los fallos técnicos lanzan una excepción, y de ahí pasan a 2 reintentos y al DLT `<topic>-dlt`. `payment-service` consume `inventory.result-dlt` (`DeadLetterListener`, bytes en crudo para que un poison pill se registre y se salte) y, si el mensaje es `RESERVED`, publica `PaymentResult` FAILED para que la saga compense.
-5. **Optimistic locking** (`@Version`) en `orders`, `product` y `reservation`: ante un conflicto se lanza una excepción y Kafka reintenta.
+5. **Optimistic locking** (`@Version`) en `orders`, `product` y `reservation`: ante un conflicto se lanza una excepción y Kafka reintenta. En `product`, además, los consumidores leen con bloqueo (`findByIdForUpdate`): si chocaran con `stockImportJob` en sus 3 intentos, el pedido acabaría en el DLT y se quedaría `PENDING`.
 6. **El cliente de un pedido sale del JWT** (`preferred_username`), nunca del body. Cada usuario solo ve sus propios pedidos: si el pedido es de otro, se devuelve 404.
 7. **`stockImportJob` aplica cada línea una sola vez.** `stock_import_line` (PK `process_date, line_number`) se inserta en la misma transacción que el cambio de stock, y `processDate` identifica la ejecución: una fecha `COMPLETED` no se repite. Toda línea saltada queda en `stock_import_error`. El `flush()` al final de `StockLineWriter` es necesario: sin él, el conflicto de `@Version` salta en el commit y el retry no actúa. El primer intento es optimista y el reintento bloquea las filas de `product`, porque con muchos pedidos del mismo producto volvería a chocar.
 8. **El job no publica en Kafka.** Si algún día hace falta avisar de una reposición, será a través de la outbox (invariante 1).
@@ -92,7 +92,7 @@ mvn verify
 ```
 
 - Necesita JDK 21. No necesita Docker: los tests usan el perfil `test` (`src/test/resources/application-test.yml`), con H2 en modo PostgreSQL, los listeners de Kafka desactivados y sin scheduler de la outbox. Flyway aplica las mismas migraciones que en producción.
-- 59 tests: dominio puro, casos de uso con adaptadores reales, `stockImportJob` completo con `@SpringBatchTest` (en su propia base H2, porque confirma transacciones), seguridad (MockMvc + `jwt()`), `OutboxPublisher` con `KafkaTemplate` mockeado y ArchUnit.
+- 60 tests: dominio puro, casos de uso con adaptadores reales, `stockImportJob` completo con `@SpringBatchTest` (en su propia base H2, porque confirma transacciones), seguridad (MockMvc + `jwt()`), `OutboxPublisher` con `KafkaTemplate` mockeado y ArchUnit.
 - Las migraciones `V1__*.sql` aún no se han publicado nunca, así que se pueden editar. **En cuanto haya un despliegue, los cambios de esquema van en una migración nueva con el siguiente número.**
 
 ## Cómo extender
@@ -108,7 +108,7 @@ mvn verify
 - La compensación devuelve el stock.
 - El pedido del usuario `boom` llega al DLT y `payment-service` lo compensa: queda `CANCELLED` y el stock vuelve. Un poison pill en `inventory.result-dlt` se registra y se salta (sin crear `-dlt-dlt`).
 - Outbox: con Kafka apagado el pedido se acepta y, al volver Kafka, se completa.
-- `stockImportJob` (18/12/2026) con el jar y PostgreSQL 16 en local, sin Docker: importación del CSV de ejemplo, fecha repetida, cron y recuperación de una ejecución `STARTED`. Con `docker compose`: migraciones V2 y V3 sobre una base ya existente, importación y fecha repetida.
+- `stockImportJob` (18/12/2026) con el jar y PostgreSQL 16 en local, sin Docker: importación del CSV de ejemplo, fecha repetida, cron y recuperación de una ejecución `STARTED`. Con `docker compose`: migraciones V2 y V3 sobre una base ya existente, importación y fecha repetida. También con carga: 8 importaciones de 20.000 líneas con 1.624 pedidos del mismo producto entrando a la vez, sin pedidos `PENDING`, con los DLT vacíos y el stock exacto.
 - Kafka UI (8080) y Adminer (8085) responden, y `notification-service` registra un "email" por cada cambio de estado.
 
 **Pendiente / ideas:**
