@@ -108,7 +108,7 @@ mvn verify
 - La compensación devuelve el stock.
 - El pedido del usuario `boom` llega al DLT y `payment-service` lo compensa: queda `CANCELLED` y el stock vuelve. Un poison pill en `inventory.result-dlt` se registra y se salta (sin crear `-dlt-dlt`).
 - Outbox: con Kafka apagado el pedido se acepta y, al volver Kafka, se completa.
-- `stockImportJob` (18/12/2026) con el jar y PostgreSQL 16 en local, sin Docker: importación del CSV de ejemplo, fecha repetida, cron y recuperación de una ejecución `STARTED`. Falta probarlo con `docker compose`.
+- `stockImportJob` (18/12/2026) con el jar y PostgreSQL 16 en local, sin Docker: importación del CSV de ejemplo, fecha repetida, cron y recuperación de una ejecución `STARTED`. Con `docker compose`: migraciones V2 y V3 sobre una base ya existente, importación y fecha repetida.
 - Kafka UI (8080) y Adminer (8085) responden, y `notification-service` registra un "email" por cada cambio de estado.
 
 **Pendiente / ideas:**
