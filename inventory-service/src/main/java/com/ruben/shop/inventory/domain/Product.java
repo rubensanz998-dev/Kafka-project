@@ -27,9 +27,13 @@ public class Product {
         return Reservation.reserved(orderId, id, quantity);
     }
 
-    /** Compensación: devuelve al stock lo que una reserva había apartado. */
+    /** Entrada de stock: compensación de una reserva o reposición de un proveedor. */
     public void restock(int quantity) {
-        stock += quantity;
+        if (quantity < 1) {
+            throw new IllegalArgumentException("La cantidad debe ser al menos 1");
+        }
+        // addExact: un desbordamiento debe fallar, no dejar el stock en negativo.
+        stock = Math.addExact(stock, quantity);
     }
 
     public String id() {

@@ -143,6 +143,56 @@ docker exec -it kafka /opt/kafka/bin/kafka-console-producer.sh --bootstrap-serve
 
 Logs de los "emails": `docker compose logs -f notification-service`
 
+## Proceso batch: importación de stock
+
+`inventory-service` incluye un job de **Spring Batch 5** (`stockImportJob`) que aplica las reposiciones diarias de los proveedores a partir de un CSV. Hay un cierre por fecha: una fecha completada no se puede repetir.
+
+**Fichero:** `docker/imports/restock-<fecha>.csv` (en Docker, `/imports`), en UTF-8 y con la cabecera obligatoria. El repo trae `restock-2026-12-18.csv`, con 20 líneas, 4 de ellas erróneas.
+
+```
+productId;quantity;supplierRef
+LAPTOP;5;ALB-1001
+```
+
+**Lanzarlo a mano** para una fecha (el job se ejecuta al arrancar y el servicio sigue funcionando):
+
+```bash
+# bash
+STOCK_IMPORT_RUN_DATE=2026-12-18 docker compose up -d --build --force-recreate inventory-service
+```
+```powershell
+# PowerShell
+$env:STOCK_IMPORT_RUN_DATE='2026-12-18'; docker compose up -d --build --force-recreate inventory-service; Remove-Item Env:STOCK_IMPORT_RUN_DATE
+```
+
+`--force-recreate` hace falta para relanzar una fecha: sin cambios en la configuración, Compose no reiniciaría el contenedor.
+
+**Programarlo:** está desactivado por defecto. Se activa con `STOCK_IMPORT_CRON="0 0 6 * * *"` en el `environment` del servicio e importa el fichero del día, según la zona horaria de la JVM (UTC en Docker; se cambia con `TZ`).
+
+**Ver el resultado:**
+- `docker compose logs inventory-service`: `Importación de stock 2026-12-18: 19 leídas, 16 escritas, 4 saltadas, estado COMPLETED`. "Leídas" no incluye las líneas mal formadas.
+- En Adminer (http://localhost:8085, base de datos `inventory`): `batch_job_execution` y `batch_step_execution` (estado y contadores), `stock_import_error` (líneas saltadas y motivo) y `stock_import_line` (líneas aplicadas).
+
+| Concepto | Cómo |
+|---|---|
+| **Chunks** | 100 líneas por transacción (`stock-import.chunk-size`) |
+| **Skip** | Cantidad menor que 1, producto desconocido o línea mal formada: se salta y queda en `stock_import_error`. Con más de 50 por ejecución (`stock-import.skip-limit`) el job falla |
+| **Retry** | Si un consumidor de Kafka cambia el mismo producto (`@Version`), el chunk se repite, con 3 intentos en total |
+| **Reinicio** | Al relanzar una fecha fallida, sigue desde el último chunk confirmado |
+| **Idempotencia** | `stock_import_line` (PK fecha + línea) se escribe en la misma transacción que el stock |
+
+**Si algo falla:**
+- **Líneas rechazadas:** corrígelas en el fichero de otro día. La fecha completada no se repite.
+- **Job FAILED:** relanza la misma fecha. No insertes, borres ni reordenes líneas del fichero: el reinicio y la idempotencia van por número de línea.
+- **La JVM murió a mitad:** la ejecución se queda en `STARTED` y Spring Batch no deja relanzarla. Comprueba que el proceso ya no existe y márcala como fallida con su `job_execution_id`:
+
+```sql
+UPDATE batch_step_execution SET status = 'FAILED', exit_code = 'FAILED', end_time = now()
+ WHERE job_execution_id = <id> AND status = 'STARTED';
+UPDATE batch_job_execution SET status = 'FAILED', exit_code = 'FAILED', end_time = now()
+ WHERE job_execution_id = <id> AND status = 'STARTED';
+```
+
 ## Qué demuestra
 
 ### Kafka
@@ -183,6 +233,8 @@ Logs de los "emails": `docker compose logs -f notification-service`
 - Un pedido que falla en otros pasos (p. ej. `order-service` sin base de datos al cancelar) sigue quedándose `PENDING` en su DLT. Faltaría un timeout general de la saga.
 - Con una pasarela real, antes de dar un cobro por fallido habría que consultarlo por `orderId` (clave de idempotencia): el cargo pudo entrar aunque fallara el commit.
 - La outbox se lee por *polling* cada 500 ms. Con mucho volumen, conviene CDC con Debezium.
+- La importación de stock no avisa a otros servicios. Si hiciera falta, publicaría un evento a través de la outbox.
+- La importación y los consumidores de Kafka compiten por las mismas filas de `product`: un mensaje que choque en todos sus reintentos acaba en el DLT.
 - La tabla `outbox_event` no se purga. Falta un job de limpieza de eventos enviados.
 - Tests de integración con Testcontainers (Kafka y Postgres reales) y métricas de consumer lag con Prometheus + Grafana.
 
@@ -192,7 +244,7 @@ Logs de los "emails": `docker compose logs -f notification-service`
 mvn verify   # requiere JDK 21; no necesita Docker (usa H2 en modo PostgreSQL)
 ```
 
-41 tests: dominio puro, casos de uso con JPA + outbox, seguridad del API, publicación de la outbox y reglas de arquitectura.
+58 tests: dominio puro, casos de uso con JPA + outbox, el job de Spring Batch (skip, retry, reinicio, idempotencia), seguridad del API, publicación de la outbox y reglas de arquitectura.
 
 ## Estructura
 
@@ -200,10 +252,10 @@ mvn verify   # requiere JDK 21; no necesita Docker (usa H2 en modo PostgreSQL)
 ├── common/                 # contratos de eventos (integration events), topics y config Kafka (DLT, reintentos)
 ├── outbox/                 # Transactional Outbox reutilizable + config de persistencia común
 ├── order-service/          # API REST segura + agregado Order
-├── inventory-service/      # agregados Product y Reservation, compensación
+├── inventory-service/      # agregados Product y Reservation, compensación, importación batch de stock
 ├── payment-service/        # agregado Payment + pasarela simulada
 ├── notification-service/   # notificaciones (log)
-├── docker/                 # init de Postgres y realm de Keycloak con los usuarios demo
+├── docker/                 # init de Postgres, realm de Keycloak con los usuarios demo y CSV de reposiciones
 ├── Dockerfile              # build multi-stage, un único Dockerfile para todos los servicios
 └── docker-compose.yml      # Kafka (KRaft) + Postgres + Keycloak + Kafka UI + Adminer + 4 servicios
 ```

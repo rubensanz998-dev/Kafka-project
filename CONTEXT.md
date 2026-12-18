@@ -14,9 +14,10 @@ Proyecto de portfolio para demostrar conocimientos de **Apache Kafka** en un esc
 | Spring Boot | 3.5.6 (Spring Kafka, Data JPA, Security OAuth2 Resource Server) |
 | Kafka | 3.8 en modo KRaft (imagen `apache/kafka`) |
 | PostgreSQL | 16, una base de datos por servicio (`orders`, `inventory`, `payments`) |
+| Spring Batch | 5.2 (la versión de Boot), solo en `inventory-service`. Sin `@EnableBatchProcessing`, que desactiva la autoconfiguración. Tablas `BATCH_*` creadas por Flyway (`V3`), con `initialize-schema: never` |
 | Flyway | migraciones en `src/main/resources/db/migration` de cada servicio |
 | Keycloak | 26, realm `shop` importado desde `docker/keycloak/shop-realm.json` |
-| Tests | JUnit 5, AssertJ, Mockito, Spring Security Test, ArchUnit 1.3, H2 (modo PostgreSQL) |
+| Tests | JUnit 5, AssertJ, Mockito, Spring Security Test, Spring Batch Test, ArchUnit 1.3, H2 (modo PostgreSQL) |
 | Build | Maven multi-módulo; un único `Dockerfile` multi-stage con `--build-arg SERVICE=<módulo>` |
 
 ## Módulos
@@ -26,7 +27,7 @@ Proyecto de portfolio para demostrar conocimientos de **Apache Kafka** en un esc
 | `common` | **Contratos públicos**: eventos de integración (`OrderCreated`, `InventoryResult`, `PaymentResult`, `OrderStatusChanged`), nombres de topics (`Topics`), `kafka-common.yml` y `KafkaCommonConfig` (creación de topics + DLT y reintentos) |
 | `outbox` | Transactional Outbox reutilizable (`Outbox`, `OutboxPublisher`, tabla `outbox_event` en la migración `V0_1`), `PersistenceConfig` (escaneo de entidades y repositorios) y `persistence-common.yml` |
 | `order-service` | API REST protegida con JWT y agregado `Order` |
-| `inventory-service` | Agregados `Product` y `Reservation`, endpoint público `/stock` |
+| `inventory-service` | Agregados `Product` y `Reservation`, endpoint público `/stock` y `stockImportJob` (`infrastructure/batch`): importa reposiciones desde `restock-<fecha>.csv` |
 | `payment-service` | Agregado `Payment` y puerto `PaymentGateway` con un adaptador simulado |
 | `notification-service` | Solo escucha `order.status` y escribe en el log. Sin base de datos ni hexagonal (no tiene lógica) |
 
@@ -35,7 +36,7 @@ Proyecto de portfolio para demostrar conocimientos de **Apache Kafka** en un esc
 **Paquetes por servicio** (hexagonal):
 - `domain`: Java puro. Agregados, value objects, eventos de dominio e interfaces de repositorio (puertos). **Prohibido** depender de Spring, `jakarta.*`, Kafka, `application` o `infrastructure`. Lo verifica `ArchitectureTest` (ArchUnit).
 - `application`: casos de uso (`@Service @Transactional`) y puertos de salida (`*EventPublisher`, `PaymentGateway`). No conoce JPA, Kafka ni adaptadores.
-- `infrastructure/{web,messaging,persistence,gateway}`: adaptadores. Las clases son package-private cuando nadie de fuera las necesita.
+- `infrastructure/{web,messaging,persistence,gateway,batch}`: adaptadores. Las clases son package-private cuando nadie de fuera las necesita.
 
 **Reglas de diseño:**
 - Las reglas de negocio viven en los agregados (`Order.confirm()`, `Product.reserve()`, `Payment.authorize()`). Los servicios de aplicación solo orquestan: cargar → llamar al dominio → guardar → publicar.
@@ -54,6 +55,8 @@ Proyecto de portfolio para demostrar conocimientos de **Apache Kafka** en un esc
 4. **Error de negocio ≠ error técnico.** Los rechazos de negocio se publican como eventos normales. Solo los fallos técnicos lanzan una excepción, y de ahí pasan a 2 reintentos y al DLT `<topic>-dlt`. `payment-service` consume `inventory.result-dlt` (`DeadLetterListener`, bytes en crudo para que un poison pill se registre y se salte) y, si el mensaje es `RESERVED`, publica `PaymentResult` FAILED para que la saga compense.
 5. **Optimistic locking** (`@Version`) en `orders`, `product` y `reservation`: ante un conflicto se lanza una excepción y Kafka reintenta.
 6. **El cliente de un pedido sale del JWT** (`preferred_username`), nunca del body. Cada usuario solo ve sus propios pedidos: si el pedido es de otro, se devuelve 404.
+7. **`stockImportJob` aplica cada línea una sola vez.** `stock_import_line` (PK `process_date, line_number`) se inserta en la misma transacción que el cambio de stock, y `processDate` identifica la ejecución: una fecha `COMPLETED` no se repite. Toda línea saltada queda en `stock_import_error`. El `flush()` al final de `StockLineWriter` es necesario: sin él, el conflicto de `@Version` salta en el commit y el retry no actúa.
+8. **El job no publica en Kafka.** Si algún día hace falta avisar de una reposición, será a través de la outbox (invariante 1).
 
 ## Flujo de eventos
 
@@ -89,8 +92,8 @@ mvn verify
 ```
 
 - Necesita JDK 21. No necesita Docker: los tests usan el perfil `test` (`src/test/resources/application-test.yml`), con H2 en modo PostgreSQL, los listeners de Kafka desactivados y sin scheduler de la outbox. Flyway aplica las mismas migraciones que en producción.
-- 41 tests: dominio puro, casos de uso con adaptadores reales, seguridad (MockMvc + `jwt()`), `OutboxPublisher` con `KafkaTemplate` mockeado y ArchUnit.
-- Las migraciones `V1__*.sql` aún no se han publicado nunca, así que se pueden editar. **En cuanto haya un despliegue, los cambios de esquema van en nuevas `V2__...`.**
+- 58 tests: dominio puro, casos de uso con adaptadores reales, `stockImportJob` completo con `@SpringBatchTest` (en su propia base H2, porque confirma transacciones), seguridad (MockMvc + `jwt()`), `OutboxPublisher` con `KafkaTemplate` mockeado y ArchUnit.
+- Las migraciones `V1__*.sql` aún no se han publicado nunca, así que se pueden editar. **En cuanto haya un despliegue, los cambios de esquema van en una migración nueva con el siguiente número.**
 
 ## Cómo extender
 
@@ -105,6 +108,7 @@ mvn verify
 - La compensación devuelve el stock.
 - El pedido del usuario `boom` llega al DLT y `payment-service` lo compensa: queda `CANCELLED` y el stock vuelve. Un poison pill en `inventory.result-dlt` se registra y se salta (sin crear `-dlt-dlt`).
 - Outbox: con Kafka apagado el pedido se acepta y, al volver Kafka, se completa.
+- `stockImportJob` (18/12/2026) con el jar y PostgreSQL 16 en local, sin Docker: importación del CSV de ejemplo, fecha repetida, cron y recuperación de una ejecución `STARTED`. Falta probarlo con `docker compose`.
 - Kafka UI (8080) y Adminer (8085) responden, y `notification-service` registra un "email" por cada cambio de estado.
 
 **Pendiente / ideas:**

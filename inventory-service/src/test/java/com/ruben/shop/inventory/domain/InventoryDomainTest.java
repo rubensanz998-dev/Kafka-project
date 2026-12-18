@@ -46,6 +46,19 @@ class InventoryDomainTest {
     }
 
     @Test
+    void restockAddsStockOnlyWithPositiveQuantity() {
+        var product = new Product("PHONE", 5);
+
+        product.restock(3);
+
+        assertThat(product.stock()).isEqualTo(8);
+        assertThatThrownBy(() -> product.restock(0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> product.restock(-1)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> product.restock(Integer.MAX_VALUE)).isInstanceOf(ArithmeticException.class);
+        assertThat(product.stock()).isEqualTo(8);
+    }
+
+    @Test
     void invariants() {
         assertThatThrownBy(() -> new Product("PHONE", -1)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> new Product("PHONE", 5).reserve("o1", 0)).isInstanceOf(IllegalArgumentException.class);

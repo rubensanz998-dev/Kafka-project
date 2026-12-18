@@ -13,3 +13,19 @@ spring:
   kafka:
     consumer:
       group-id: inventory-service
+  batch:
+    job:
+      enabled: false             # el job no se lanza al arrancar: lo hace StockImportLauncher
+    jdbc:
+      initialize-schema: never   # las tablas BATCH_* las crea Flyway (V3)
+  task:
+    scheduling:
+      pool:
+        size: 2                  # con un solo hilo, el job pararía la publicación de la outbox mientras dura
+
+stock-import:
+  dir: ${STOCK_IMPORT_DIR:docker/imports}
+  chunk-size: 100
+  skip-limit: 50
+  cron: "-"                      # desactivado; p. ej. STOCK_IMPORT_CRON="0 0 6 * * *"
+  run-date: ""                   # lanzamiento manual al arrancar: STOCK_IMPORT_RUN_DATE=2026-12-18

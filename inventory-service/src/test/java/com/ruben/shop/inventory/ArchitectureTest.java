@@ -18,5 +18,6 @@ class ArchitectureTest {
 
     @ArchTest
     static final ArchRule applicationDoesNotKnowAdapters = noClasses().that().resideInAPackage("..application..")
-            .should().dependOnClassesThat().resideInAnyPackage("..infrastructure..", "org.apache.kafka..", "jakarta.persistence..");
+            .should().dependOnClassesThat().resideInAnyPackage(
+                    "..infrastructure..", "org.apache.kafka..", "jakarta.persistence..", "org.springframework.batch..");
 }

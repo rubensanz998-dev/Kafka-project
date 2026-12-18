@@ -98,6 +98,10 @@ services:
     environment:
       KAFKA_BOOTSTRAP: kafka:29092
       DB_HOST: postgres
+      STOCK_IMPORT_DIR: /imports
+      STOCK_IMPORT_RUN_DATE: ${STOCK_IMPORT_RUN_DATE:-}   # con una fecha, importa su CSV al arrancar
+    volumes:
+      - ./docker/imports:/imports:ro
     depends_on:
       kafka:
         condition: service_healthy
