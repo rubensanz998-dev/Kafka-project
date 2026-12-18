@@ -177,7 +177,7 @@ $env:STOCK_IMPORT_RUN_DATE='2026-12-18'; docker compose up -d --build --force-re
 |---|---|
 | **Chunks** | 100 líneas por transacción (`stock-import.chunk-size`) |
 | **Skip** | Cantidad menor que 1, producto desconocido o línea mal formada: se salta y queda en `stock_import_error`. Con más de 50 por ejecución (`stock-import.skip-limit`) el job falla |
-| **Retry** | Si un consumidor de Kafka cambia el mismo producto (`@Version`), el chunk se repite, con 3 intentos en total |
+| **Retry** | Si un consumidor de Kafka cambia el mismo producto (`@Version`), el chunk se repite, con 3 intentos en total. El reintento bloquea antes las filas (`SELECT … FOR UPDATE`) para no volver a chocar |
 | **Reinicio** | Al relanzar una fecha fallida, sigue desde el último chunk confirmado |
 | **Idempotencia** | `stock_import_line` (PK fecha + línea) se escribe en la misma transacción que el stock |
 
@@ -234,7 +234,7 @@ UPDATE batch_job_execution SET status = 'FAILED', exit_code = 'FAILED', end_time
 - Con una pasarela real, antes de dar un cobro por fallido habría que consultarlo por `orderId` (clave de idempotencia): el cargo pudo entrar aunque fallara el commit.
 - La outbox se lee por *polling* cada 500 ms. Con mucho volumen, conviene CDC con Debezium.
 - La importación de stock no avisa a otros servicios. Si hiciera falta, publicaría un evento a través de la outbox.
-- La importación y los consumidores de Kafka compiten por las mismas filas de `product`: un mensaje que choque en todos sus reintentos acaba en el DLT.
+- La importación y los consumidores de Kafka compiten por las mismas filas de `product`: un pedido que choque en sus 3 intentos acaba en `order.created-dlt` y se queda `PENDING`. Solo se ha visto en una prueba extrema (3 de 1.380 pedidos, importando 160.000 líneas del mismo producto a la vez). Se resolvería bloqueando la fila también en el consumidor.
 - La tabla `outbox_event` no se purga. Falta un job de limpieza de eventos enviados.
 - Tests de integración con Testcontainers (Kafka y Postgres reales) y métricas de consumer lag con Prometheus + Grafana.
 
@@ -244,7 +244,7 @@ UPDATE batch_job_execution SET status = 'FAILED', exit_code = 'FAILED', end_time
 mvn verify   # requiere JDK 21; no necesita Docker (usa H2 en modo PostgreSQL)
 ```
 
-58 tests: dominio puro, casos de uso con JPA + outbox, el job de Spring Batch (skip, retry, reinicio, idempotencia), seguridad del API, publicación de la outbox y reglas de arquitectura.
+59 tests: dominio puro, casos de uso con JPA + outbox, el job de Spring Batch (skip, retry, reinicio, idempotencia), seguridad del API, publicación de la outbox y reglas de arquitectura.
 
 ## Estructura
 

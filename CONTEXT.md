@@ -55,7 +55,7 @@ Proyecto de portfolio para demostrar conocimientos de **Apache Kafka** en un esc
 4. **Error de negocio ≠ error técnico.** Los rechazos de negocio se publican como eventos normales. Solo los fallos técnicos lanzan una excepción, y de ahí pasan a 2 reintentos y al DLT `<topic>-dlt`. `payment-service` consume `inventory.result-dlt` (`DeadLetterListener`, bytes en crudo para que un poison pill se registre y se salte) y, si el mensaje es `RESERVED`, publica `PaymentResult` FAILED para que la saga compense.
 5. **Optimistic locking** (`@Version`) en `orders`, `product` y `reservation`: ante un conflicto se lanza una excepción y Kafka reintenta.
 6. **El cliente de un pedido sale del JWT** (`preferred_username`), nunca del body. Cada usuario solo ve sus propios pedidos: si el pedido es de otro, se devuelve 404.
-7. **`stockImportJob` aplica cada línea una sola vez.** `stock_import_line` (PK `process_date, line_number`) se inserta en la misma transacción que el cambio de stock, y `processDate` identifica la ejecución: una fecha `COMPLETED` no se repite. Toda línea saltada queda en `stock_import_error`. El `flush()` al final de `StockLineWriter` es necesario: sin él, el conflicto de `@Version` salta en el commit y el retry no actúa.
+7. **`stockImportJob` aplica cada línea una sola vez.** `stock_import_line` (PK `process_date, line_number`) se inserta en la misma transacción que el cambio de stock, y `processDate` identifica la ejecución: una fecha `COMPLETED` no se repite. Toda línea saltada queda en `stock_import_error`. El `flush()` al final de `StockLineWriter` es necesario: sin él, el conflicto de `@Version` salta en el commit y el retry no actúa. El primer intento es optimista y el reintento bloquea las filas de `product`, porque con muchos pedidos del mismo producto volvería a chocar.
 8. **El job no publica en Kafka.** Si algún día hace falta avisar de una reposición, será a través de la outbox (invariante 1).
 
 ## Flujo de eventos
@@ -92,7 +92,7 @@ mvn verify
 ```
 
 - Necesita JDK 21. No necesita Docker: los tests usan el perfil `test` (`src/test/resources/application-test.yml`), con H2 en modo PostgreSQL, los listeners de Kafka desactivados y sin scheduler de la outbox. Flyway aplica las mismas migraciones que en producción.
-- 58 tests: dominio puro, casos de uso con adaptadores reales, `stockImportJob` completo con `@SpringBatchTest` (en su propia base H2, porque confirma transacciones), seguridad (MockMvc + `jwt()`), `OutboxPublisher` con `KafkaTemplate` mockeado y ArchUnit.
+- 59 tests: dominio puro, casos de uso con adaptadores reales, `stockImportJob` completo con `@SpringBatchTest` (en su propia base H2, porque confirma transacciones), seguridad (MockMvc + `jwt()`), `OutboxPublisher` con `KafkaTemplate` mockeado y ArchUnit.
 - Las migraciones `V1__*.sql` aún no se han publicado nunca, así que se pueden editar. **En cuanto haya un despliegue, los cambios de esquema van en una migración nueva con el siguiente número.**
 
 ## Cómo extender

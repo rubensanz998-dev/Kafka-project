@@ -16,6 +16,7 @@ import org.springframework.batch.test.JobRepositoryTestUtils;
 import org.springframework.batch.test.context.SpringBatchTest;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.QueryTimeoutException;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -180,17 +181,41 @@ class StockImportJobTest {
         assertThat(inventory.currentStock()).containsEntry("PHONE", 12);
     }
 
-    @Test
-    void chunkIsRetriedWhenAnotherTransactionChangesTheStock() throws Exception {
+    /** Lo que haría un consumidor de Kafka: reservar 4 unidades mientras el chunk está a medias. */
+    private void reserveFourPhonesInAnotherTransaction() {
         var otherTransaction = new TransactionTemplate(transactionManager);
         otherTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        otherTransaction.executeWithoutResult(tx -> jdbc.sql(
+                "UPDATE product SET stock = stock - 4, version = version + 1 WHERE id = 'PHONE'").update());
+    }
+
+    @Test
+    void changeBeforeRestockingIsNotAConflict() throws Exception {
+        var attempts = new AtomicInteger();
+        doAnswer(call -> {
+            if (attempts.incrementAndGet() == 1) {
+                reserveFourPhonesInAnotherTransaction();
+            }
+            return call.callRealMethod();
+        }).when(restockService).restock("PHONE", 3);
+
+        jobLauncher.launchJob(parameters(HEADER + "PHONE;3;A\n"));
+
+        assertThat(attempts).as("el stock se lee justo antes de sumar, no al validar la línea").hasValue(1);
+        assertThat(inventory.currentStock()).containsEntry("PHONE", 9);
+    }
+
+    @Test
+    void chunkIsRetriedWhenAnotherTransactionChangesTheStock() throws Exception {
         var attempts = new AtomicInteger();
         doAnswer(call -> {
             call.callRealMethod();
             if (attempts.incrementAndGet() == 1) {
-                // Lo que haría un consumidor de Kafka: reservar 4 unidades mientras el chunk está a medias.
-                otherTransaction.executeWithoutResult(tx -> jdbc.sql(
-                        "UPDATE product SET stock = stock - 4, version = version + 1 WHERE id = 'PHONE'").update());
+                reserveFourPhonesInAnotherTransaction();
+            } else {
+                // El reintento tiene la fila bloqueada: nadie puede volver a provocar un conflicto.
+                assertThatThrownBy(this::reserveFourPhonesInAnotherTransaction)
+                        .isInstanceOf(QueryTimeoutException.class);
             }
             return null;
         }).when(restockService).restock("PHONE", 3);
